@@ -1,0 +1,64 @@
+\documentclass[twocolumn,10pt]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+
+\title{\textbf{FTLQ: Sub-Second Ahead-of-Time Circuit Specialization, 64-Amplitude FTL-RAM Tiles, and Dual-Socket NUMA-Sharded 36-Qubit Simulation on Commodity CPUs}}
+\author{Sascha (\texttt{S4sch}) \and FTLQ Contributors \\ \small\url{https://github.com/S4sch/ftlq}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Full-statevector quantum simulation on CPU servers is severely limited by DRAM capacity, memory bandwidth, cross-socket NUMA contention, and compiler latency. At 35 qubits, an IEEE \texttt{fp64} statevector consumes 512~GiB (overflowing a single 504~GiB Xeon socket); at 36 qubits it requires 1,024~GiB. We present \textbf{FTLQ}, a zero-dependency C++23 AVX-512 quantum simulation framework combining: (i) 64-amplitude \textbf{FTL-RAM} block floating-point tiles (\texttt{BFP-32/24/16}) with cache-resident full-precision gate fusion and Pass-0 EVEX non-temporal streaming stores (enabled via an upstream patch to \texttt{ftlc 0.5.3}, \texttt{rysana-os/ftlc\#930}, yielding a $6.05\times$ streaming-store speedup); (ii) top-qubit \textbf{dual-socket NUMA-local sharding} (\texttt{--numa-split}, \texttt{SYS\_mbind} across 128 threads) saturating all 16 DDR4 channels simultaneously; (iii) \textbf{sub-second AOT circuit specialization} compiling bespoke C++23 AVX-512 binaries in $0.11\text{ s}$ ($137\times\text{--}158\times$ faster than Clang~20 and GCC~14); and (iv) \textbf{FTL-ADP} adaptive per-tile dynamic precision. On a GPU-less dual-socket Intel Xeon Platinum 8352Y server, FTLQ runs a 32-qubit dense driven spin bath (\texttt{--bfp32 --numa-split}, 13-digit $P_1$) in \textbf{4.022~s} (\textbf{12.3$\times$ faster than Qiskit Aer}), a 32-qubit variational ring in \textbf{1.72~s}, and a live \textbf{36-qubit dense statevector ($68.7\times 10^9$ amplitudes, 264~GiB) in 72.80~s} (8.22~s per warm pass, $\text{norm}=1.0000021$).
+\end{abstract}
+
+\section{Introduction}
+Statevector quantum simulators evolve $|\psi\rangle \in \mathbb{C}^{2^n}$ under unitary gates with an arithmetic intensity below 1~FLOP/byte, making performance strictly DRAM-bandwidth and DRAM-capacity bound. Mainstream simulators such as Qiskit Aer~\cite{aer} and PennyLane Lightning~\cite{lightning} rely on generic runtime gate dispatch over uncompressed \texttt{fp64}/\texttt{fp32} arrays, hitting both single-socket memory walls at 35--36 qubits and subtle 64-bit scaling bugs at 32 qubits.
+
+\textbf{FTLQ} addresses these bottlenecks holistically through hardware-software co-design around AVX-512, Linux NUMA memory binding, block-floating-point tile compression, and the ultra-fast \texttt{ftlc} compiler~\cite{ftlc}.
+
+\section{Architecture and Methods}
+\subsection{FTL-RAM 64-Amplitude Tiles and EVEX Streaming Stores}
+Statevectors are partitioned into contiguous 64-amplitude tiles sharing one \texttt{fp64} scale factor in DRAM: \texttt{bfp32} ($8.125\text{ B/amp}$, $\sim 13$-digit $P_1$, 35q = 260~GiB on one socket), \texttt{bfp24} ($6.125\text{ B/amp}$, $\sim 10$-digit $P_1$, 36q = 392~GiB on one socket), and \texttt{bfp16} ($4.125\text{ B/amp}$, 36q = 264~GiB). During each fused pass, a 512~KiB L2 block is decompressed once, updated across all fused low-qubit gates in L1/L2 cache at full \texttt{fp64}/\texttt{fp32} precision, and written back once.
+
+To eliminate Read-For-Ownership (RFO) DRAM traffic during Pass-0 state initialization, FTLQ emits AVX-512 EVEX non-temporal stores (\texttt{vmovntdq}/\texttt{vmovntpd}/\texttt{vmovntps}). We identified and fixed a missing EVEX streaming-store lowering in \texttt{ftlc 0.5.3} (\texttt{rysana-os/ftlc\#930}), achieving bit-identical stage2/stage3 bootstrap and a $6.05\times$ microbenchmark speedup.
+
+\subsection{Dual-Socket Top-Qubit NUMA Sharding}
+Under \texttt{--numa-split}, amplitudes with $q_{n-1}=0$ are bound via \texttt{SYS\_mbind} to NUMA Node~0 (64 threads on Socket~0) and $q_{n-1}=1$ to NUMA Node~1 (64 threads on Socket~1). All gates acting on qubits $0,\dots,n-2$ execute simultaneously across both sockets with strictly local DDR4 traffic and zero cross-socket UPI bandwidth contention. Byte-identical parity with single-socket execution was verified via \texttt{cmp} at 20 qubits.
+
+\subsection{Sub-Second AOT Circuit Specialization and FTL-ADP}
+Because \texttt{ftlc 0.5.3} builds all 9 C++23 AVX-512 source files of FTLQ in $0.164\text{ s}$ (vs.\ $22.47\text{ s}$ Clang~20 and $25.92\text{ s}$ GCC~14), \texttt{ftlq specialize} compiles a circuit-specific zero-branch C++23 binary with baked gate matrices and L1 fusion loops in $0.105\text{--}0.109\text{ s}$. Additionally, \textbf{FTL-ADP} (\texttt{--adp}) dynamically selects per-tile storage among \texttt{ZERO} (0~B), \texttt{CONST} (16~B exact \texttt{fp64}), \texttt{BFP16}, and \texttt{HI32}, skipping $99.91\%$ of zero tiles while improving $P_1$ accuracy by $84{,}000\times$ over uniform \texttt{bfp16} on structured states.
+
+\section{Benchmarks and Upstream Validation}
+All runs used an HPE ProLiant DL380 Gen10 Plus (2$\times$ Intel Xeon Platinum 8352Y, 64C/128T, 1.0~TiB DDR4-3200, no GPUs).
+
+\begin{table}[h]
+\centering
+\scriptsize
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Circuit / Backend} & \textbf{Qubits} & \textbf{RAM} & \textbf{Time} & \textbf{Note} \\
+\midrule
+Aer \texttt{fp64} driven bath & 32 & 64~GiB & 49.6~s & Baseline \\
+FTLQ \texttt{bfp32 --numa-split} & 32 & 32.5~GiB & \textbf{4.022~s} & \textbf{12.3$\times$}, 13-dig $P_1$ \\
+FTLQ AOT \texttt{bfp16} (1 sock) & 32 & 16.5~GiB & \textbf{4.03~s} & $+0.11\text{ s}$ build \\
+FTLQ AOT \texttt{bfp16} var.\ ring & 32 & 16.5~GiB & \textbf{1.72~s} & 1 socket \\
+FTLQ \texttt{bfp16} driven bath & 35 & 132~GiB & \textbf{35.0~s} & 1 socket \\
+\textbf{FTLQ \texttt{bfp16 --numa-split}} & \textbf{36} & \textbf{264~GiB} & \textbf{72.80~s} & 8.22~s/pass \\
+\bottomrule
+\end{tabular}
+\caption{Verified 32--36 qubit benchmarks on a single dual-socket Xeon server.}
+\end{table}
+
+Cross-checks against Qiskit Aer \texttt{fp64} confirmed $8.18\times 10^{-17}$ max amplitude error on OpenQASM~3.0 QAOA MaxCut, $8.88\times 10^{-16}$ on zero-copy $\rho_{01}$, and $1.33\times 10^{-15}$ on finite-bath trace distance. Stress-testing also produced three verified upstream PRs: PennyLane Lightning~\texttt{\#1506} (fixing \texttt{\#1487}/\texttt{\#1489}, live-verified at 32q/64~GiB), PyMatching~\texttt{\#205} (closing \texttt{\#168}, $\sim 6\%$ faster correlated QEC decoding), and Qiskit Aer~\texttt{\#2562} (fixing \texttt{\#2380}, MPS \texttt{max\_bond\_dimension} memory estimation).
+
+\begin{thebibliography}{9}
+\bibitem{aer} Qiskit Aer, \url{https://github.com/Qiskit/qiskit-aer}.
+\bibitem{lightning} PennyLane Lightning, \url{https://github.com/PennyLaneAI/pennylane-lightning}.
+\bibitem{ftlc} FTLC 0.5.3, \url{https://github.com/rysana-os/ftlc}.
+\end{thebibliography}
+\end{document}
